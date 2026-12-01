@@ -1,0 +1,14 @@
+# Виртуальное окружение и кэши
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Артефакты сборки PyInstaller
+build/
+dist/
+*.spec
+
+# Отчёты сканирования
+osint_report.json
+osint_report.html
