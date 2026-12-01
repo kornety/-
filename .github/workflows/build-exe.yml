@@ -1,0 +1,49 @@
+# Сборка автономного Windows .exe (PyInstaller) на раннере GitHub Actions
+# и публикация файла в GitHub Release.
+#
+# Запускается автоматически при push тега v*, либо вручную (workflow_dispatch).
+name: Build Windows EXE
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build EXE (PyInstaller, one file)
+        run: pyinstaller --onefile --clean --name OSINT-Audit osint_audit.py
+
+      - name: Publish OSINT-Audit.exe to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF}" != refs/tags/* ]]; then tag="v1.0.1"; fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "dist/OSINT-Audit.exe" --clobber
+          else
+            gh release create "$tag" "dist/OSINT-Audit.exe" \
+              --title "OSINT-Audit $tag" \
+              --notes "Автономная сборка Windows (OSINT-Audit.exe), собрана GitHub Actions. Легальный аудит публичного цифрового следа по никнейму и самоаудит номера телефона. См. README."
+          fi
