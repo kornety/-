@@ -1099,7 +1099,15 @@ def main() -> int:
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        code = main()
+        # Защита от «мигающего» окна при запуске двойным кликом:
+        # если программа завершилась с ошибкой/справкой — ждём Enter.
+        if code != 0 and sys.stdin.isatty():
+            try:
+                input("\nНажмите Enter для выхода...")
+            except (EOFError, KeyboardInterrupt):
+                pass
+        sys.exit(code)
     except KeyboardInterrupt:
         print("\n[!] Работа прервана пользователем.")
         sys.exit(130)
