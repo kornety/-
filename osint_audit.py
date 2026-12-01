@@ -701,7 +701,258 @@ def export_html(path: str, report: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6. Точка входа и разбор аргументов командной строки
+# 6. Самоаудит номера телефона (легальный режим)
+# ---------------------------------------------------------------------------
+# Режим НЕ «пробивает» номер по чужим базам и не собирает данные о человеке.
+# Он помогает владельцу номера увидеть собственный публичный след:
+# нормализует номер, показывает справочные данные нумерации, формирует
+# официальные ссылки мессенджеров и готовые поисковые запросы, которые
+# пользователь открывает в браузере ВРУЧНУЮ.
+
+PHONE_ATTESTATION = (
+    "ПОДТВЕРЖДЕНИЕ: проверяемый номер принадлежит мне либо я получил "
+    "письменное согласие владельца. Автоматизированный сбор персональных "
+    "данных о третьих лицах не производится и не поддерживается."
+)
+
+# Справочная таблица соответствия префиксов стран (открытые данные планов нумерации).
+COUNTRY_BY_PREFIX: tuple[tuple[str, str], ...] = (
+    ("+375", "Беларусь"),
+    ("+373", "Молдова"),
+    ("+374", "Армения"),
+    ("+380", "Украина"),
+    ("+77", "Казахстан"),
+    ("+7", "Россия / Казахстан"),
+    ("+1", "США / Канада"),
+    ("+33", "Франция"),
+    ("+44", "Великобритания"),
+    ("+49", "Германия"),
+    ("+90", "Турция"),
+    ("+995", "Грузия"),
+    ("+992", "Таджикистан"),
+    ("+993", "Туркменистан"),
+    ("+996", "Киргизия"),
+    ("+998", "Узбекистан"),
+    ("+86", "Китай"),
+)
+
+# Справочная таблица диапазонов DEF-кодов РФ (открытые данные планов нумерации).
+# Из-за MNP (переносимости номеров) реальный оператор может отличаться.
+RU_OPERATOR_BY_DEF: tuple[tuple[int, int, str], ...] = (
+    (910, 919, "МТС"),
+    (980, 989, "МТС"),
+    (920, 929, "МегаФон"),
+    (930, 939, "МегаФон"),
+    (900, 909, "Билайн"),
+    (960, 969, "Билайн"),
+    (950, 959, "Tele2 / ЮТМобиль / другие"),
+    (970, 979, "Tele2 / другие"),
+    (990, 999, "Tele2 / другие"),
+)
+
+
+def normalize_phone(raw: str) -> str:
+    """Нормализует номер к формату E.164 (+<код><номер>). Бросает ValueError."""
+    cleaned = re.sub(r"[\s()\-.]", "", raw.strip())
+    if re.fullmatch(r"8\d{10}", cleaned) and cleaned[1] in "79":
+        # Российский формат 8 (9xx) ... -> +7...
+        cleaned = "+7" + cleaned[1:]
+    elif cleaned.startswith("8") and len(cleaned) == 11:
+        cleaned = "+7" + cleaned[1:]
+    elif cleaned.isdigit():
+        cleaned = "+" + cleaned
+    if not re.fullmatch(r"\+\d{8,15}", cleaned):
+        raise ValueError(
+            "номер не распознан: ожидается 8–15 цифр, допускается префикс + / 8"
+        )
+    return cleaned
+
+
+def describe_number(e164: str) -> dict[str, str]:
+    """Возвращает справочные сведения о номере (открытые планы нумерации)."""
+    country = "неизвестно"
+    for prefix, name in COUNTRY_BY_PREFIX:
+        if e164.startswith(prefix):
+            country = name
+            break
+    info = {"Страна/регион": country, "Формат E.164": e164}
+    if e164.startswith("+77"):
+        info["Формат РФ/КЗ"] = "международный формат Казахстана"
+        return info
+    if e164.startswith("+7") and len(e164) == 12 and e164[2] == "9":
+        def_code = int(e164[2:5])
+        info["Формат РФ"] = f"8 {e164[2:5]} {e164[5:8]}-{e164[8:10]}-{e164[10:12]}"
+        for start, end, operator in RU_OPERATOR_BY_DEF:
+            if start <= def_code <= end:
+                info["Оператор (справочно)"] = f"{operator} — по диапазону DEF {def_code}"
+                info["Важно"] = "из-за MNP номер мог быть перенесён к другому оператору"
+                break
+    return info
+
+
+def phone_link_suggestions(e164: str) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Готовые официальные ссылки мессенджеров и поисковые запросы (для ручного открытия)."""
+    digits = e164.lstrip("+")
+    variants = [digits]
+    if e164.startswith("+7") and len(e164) == 12:
+        variants.append("8" + digits[1:])  # привычный российский формат
+
+    messengers = [
+        ("WhatsApp — официальная ссылка wa.me", f"https://wa.me/{digits}"),
+        ("Viber — открыть чат по номеру", f"viber://chat?number=%2B{digits}"),
+        ("Telegram — проверка вручную: приложение → Контакты → «Найти по контактам»",
+         "https://telegram.org/faq"),
+    ]
+    queries: list[tuple[str, str]] = []
+    for variant in variants:
+        encoded = quote(f'"{variant}"')
+        queries.extend([
+            (f'Google: "{variant}"', f"https://www.google.com/search?q={encoded}"),
+            (f'Яндекс: "{variant}"', f"https://yandex.ru/search/?text={encoded}"),
+            (f'DuckDuckGo: "{variant}"', f"https://html.duckduckgo.com/html/?q={encoded}"),
+        ])
+    return messengers, queries
+
+
+def run_phone_mode(console: Console, args: argparse.Namespace) -> int:
+    """Легальный режим самоаудита номера телефона (только собственный номер / с согласием)."""
+    try:
+        e164 = normalize_phone(args.phone)
+    except ValueError as exc:
+        console.print(f"[red][ОШИБКА] {exc}[/red]")
+        return 2
+
+    print_banner(console)
+    if print_legal_warning(console, args.accept) != 0:
+        return 2
+
+    # Подтверждение права проверять номер.
+    console.print(Panel(PHONE_ATTESTATION, title="[yellow]⚠ ПОДТВЕРЖДЕНИЕ ЛИЧНОГО ПРИМЕНЕНИЯ[/yellow]",
+                        border_style="yellow"))
+    if args.confirm_own_number:
+        console.print("[green]✓ Подтверждение принято (флаг --confirm-own-number).[/green]\n")
+    else:
+        if not sys.stdin.isatty():
+            console.print("[red]Неинтерактивный запуск требует флага --confirm-own-number.[/red]")
+            return 2
+        try:
+            answer = input("Номер принадлежит вам или есть письменное согласие владельца? (да/нет): ")
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if answer.strip().lower() not in ("да", "д", "y", "yes", "+"):
+            console.print("[yellow]Без подтверждения проверка не выполняется.[/yellow]")
+            return 2
+
+    info = describe_number(e164)
+    meta_lines = "\n".join(f"[bold]{key}:[/bold] {value}" for key, value in info.items())
+    console.print(Panel(meta_lines, title="[bold blue]НОРМАЛИЗАЦИЯ И СПРАВОЧНЫЕ ДАННЫЕ[/bold blue]",
+                        border_style="blue"))
+    console.print("[dim]Справочные данные носят информационный характер "
+                  "(открытые планы нумерации); юридически значимые сведения "
+                  "предоставляет только оператор связи по запросу правоохранительных органов.[/dim]\n")
+
+    messengers, queries = phone_link_suggestions(e164)
+
+    links_text = "\n".join(f"• [bold]{label}[/bold]\n  [link={url}]{url}[/link]" for label, url in messengers)
+    console.print(Panel(links_text, title="[bold blue]ОФИЦИАЛЬНЫЕ ССЫЛКИ (ручная проверка)[/bold blue]",
+                        border_style="blue"))
+    console.print("[dim]Программа не автоматизирует проверку мессенджеров: их правила это "
+                  "запрещают. Откройте ссылки вручную — интерфейс мессенджера сам покажет, "
+                  "зарегистрирован ли номер.[/dim]\n")
+
+    query_text = "\n".join(
+        f"• [bold]{label}[/bold]\n  [link={url}]{url}[/link]" for label, url in queries
+    )
+    console.print(Panel(query_text, title="[bold blue]ПОИСКОВЫЕ ЗАПРОСЫ (откройте в браузере)[/bold blue]",
+                        border_style="blue"))
+    console.print("[dim]Это готовые поисковые запросы по публичным страницам. Просмотр — "
+                  "за вами; автоматический сбор и агрегация найденных персональных данных "
+                  "не выполняются.[/dim]\n")
+
+    report = {
+        "tool": TOOL_NAME,
+        "version": __version__,
+        "mode": "phone_self_audit",
+        "target": {"phone_e164": e164, **info},
+        "links": {
+            "messengers": [{"label": label, "url": url} for label, url in messengers],
+            "search_queries": [{"label": label, "url": url} for label, url in queries],
+        },
+        "attestation": PHONE_ATTESTATION,
+        "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "disclaimer": (
+            "Отчёт сформирован в режиме самоаудита номера телефона. Данные о третьих "
+            "лицах не собирались. Использование регулируется ФЗ-152 «О персональных "
+            "данных»; ответственность за законность использования несёт пользователь."
+        ),
+    }
+    reports: list[str] = []
+    if args.json:
+        export_json(args.json, report)
+        reports.append(args.json)
+    if args.html:
+        export_phone_html(args.html, report)
+        reports.append(args.html)
+
+    summary = f"Номер: [bold]{e164}[/bold] · Ссылок подготовлено: [bold]{len(messengers) + len(queries)}[/bold]"
+    if reports:
+        summary += f"\nОтчёты сохранены: [green]{', '.join(reports)}[/green]"
+    else:
+        summary += "\n[dim]Сохранить отчёт: запустите с флагом --json и/или --html[/dim]"
+    console.print(Panel(summary, title="[bold blue]СВОДКА[/bold blue]", border_style="blue"))
+    return 0
+
+
+def export_phone_html(path: str, report: dict) -> None:
+    """HTML-отчёт режима самоаудита номера (официальный стиль)."""
+    esc = html.escape
+    info_rows = "".join(
+        f"<tr><td>{esc(key)}</td><td><b>{esc(value)}</b></td></tr>"
+        for key, value in report["target"].items()
+    )
+    link_items = "".join(
+        f"<li><a href='{esc(item['url'])}'>{esc(item['label'])}</a> "
+        f"<span class='url'>{esc(item['url'])}</span></li>"
+        for item in report["links"]["messengers"] + report["links"]["search_queries"]
+    )
+    doc = f"""<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{esc(TOOL_NAME)} — самоаудит номера {esc(report['target']['phone_e164'])}</title>
+<style>{_HTML_CSS} li {{ margin:8px 0; }}</style>
+</head>
+<body>
+<header>
+  <h1>{esc(TOOL_NAME)} · Самоаудит номера телефона</h1>
+  <p>Проверка собственного публичного следа · без сбора данных о третьих лицах</p>
+</header>
+<main>
+  <section class="meta">
+    <h2>Параметры</h2>
+    <table>{info_rows}</table>
+  </section>
+  <section class="results">
+    <h2>Ссылки для ручной проверки</h2>
+    <ol>{link_items}</ol>
+    <p style="color:#57606a;font-size:13px">Ссылки открываются вручную. Автоматизация
+    проверки мессенджеров и агрегация персональных данных не выполняются.</p>
+  </section>
+</main>
+<footer>
+  {esc(report['disclaimer'])}<br>
+  {esc(report['attestation'])}<br>
+  Сформировано: {esc(report['finished_at'])} · {esc(report['tool'])} v{esc(report['version'])}
+</footer>
+</body>
+</html>"""
+    with open(path, "w", encoding="utf-8") as file:
+        file.write(doc)
+
+
+# ---------------------------------------------------------------------------
+# 7. Точка входа и разбор аргументов командной строки
 # ---------------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
@@ -715,12 +966,21 @@ def build_parser() -> argparse.ArgumentParser:
             "Примеры:\n"
             "  python osint_audit.py johndoe --accept --json --html\n"
             "  python osint_audit.py @johndoe --sites github,telegram --delay 1.0\n"
+            "  python osint_audit.py --phone +79001234567 --accept --confirm-own-number\n"
             "  python osint_audit.py --list-sites\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("username", nargs="?",
                        help="никнейм для проверки (префикс @ необязателен)")
+    parser.add_argument("--phone", metavar="NUMBER",
+                       help="режим самоаудита номера телефона (только свой номер "
+                            "или с письменным согласием владельца): нормализация, "
+                            "справочные данные нумерации, официальные ссылки и "
+                            "поисковые запросы для ручной проверки")
+    parser.add_argument("--confirm-own-number", action="store_true",
+                       help="подтвердить, что проверяемый номер принадлежит вам "
+                            "или на него есть письменное согласие владельца")
     parser.add_argument("--timeout", type=float, default=12.0, metavar="SEC",
                        help="таймаут одного HTTP-запроса, сек (по умолчанию 12)")
     parser.add_argument("--delay", type=float, default=0.5, metavar="SEC",
@@ -775,6 +1035,11 @@ def main() -> int:
     if args.list_sites:
         print_sites_table(Console(no_color=args.no_color))
         return 0
+    if args.phone and args.username:
+        print("[ОШИБКА] Укажите либо никнейм, либо --phone, но не одновременно.", file=sys.stderr)
+        return 2
+    if args.phone:
+        return run_phone_mode(Console(no_color=args.no_color), args)
     if not args.username:
         parser.print_help()
         return 2
