@@ -171,6 +171,10 @@ python osint_audit.py --phone +79001234567 --accept --confirm-own-number --json 
 
 ## Сборка автономного .exe (Windows)
 
+> 💾 **Готовую сборку `OSINT-Audit.exe` можно скачать без сборки** —
+> в разделе [Releases](../../releases) репозитория (файл собирается
+> автоматически GitHub Actions на Windows-раннере).
+
 Утилиту можно собрать в один `.exe` без Python на целевой машине:
 
 ```bat
